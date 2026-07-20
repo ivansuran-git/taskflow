@@ -30,7 +30,7 @@ function readLocalTasks(): Task[] {
     const stored = localStorage.getItem(STORAGE_KEY)
     if (!stored) return []
     return (JSON.parse(stored) as Partial<Task>[]).map((task) => ({
-      id: task.id ?? crypto.randomUUID(),
+      id: crypto.randomUUID(),
       title: task.title ?? 'Bez názvu',
       note: task.note ?? '',
       category: task.category ?? 'Osobné',
