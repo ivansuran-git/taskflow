@@ -3,5 +3,6 @@ dist
 .DS_Store
 *.local
 *.log
+*.tsbuildinfo
 .vscode/*
 !.vscode/extensions.json
