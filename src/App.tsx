@@ -1,7 +1,14 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react'
 import type { Session } from '@supabase/supabase-js'
 import { supabase } from './supabase'
-import type { Filter, Priority, Task } from './types'
+import type {
+  Filter,
+  Priority,
+  Project,
+  ProjectMember,
+  Task,
+  TaskStatus,
+} from './types'
 
 const STORAGE_KEY = 'taskflow.tasks'
 const categories = ['Práca', 'Osobné', 'Nákupy', 'Zdravie', 'Štúdium']
@@ -18,8 +25,10 @@ interface TaskRow {
   note: string
   category: string
   project: string
+  project_id: string | null
   assignees: string[]
   completed: boolean
+  status: TaskStatus
   priority: Priority
   due_date: string | null
   created_at: string
@@ -35,8 +44,13 @@ function readLocalTasks(): Task[] {
       note: task.note ?? '',
       category: task.category ?? 'Osobné',
       project: task.project ?? 'Bez projektu',
+      projectId: task.projectId ?? null,
       assignees: Array.isArray(task.assignees) ? task.assignees : [],
+      assignedUserIds: Array.isArray(task.assignedUserIds)
+        ? task.assignedUserIds
+        : [],
       completed: task.completed ?? false,
+      status: task.status ?? (task.completed ? 'done' : 'todo'),
       priority: task.priority ?? 'medium',
       dueDate: task.dueDate ?? '',
       createdAt: task.createdAt ?? new Date().toISOString(),
@@ -53,8 +67,11 @@ function fromRow(row: TaskRow): Task {
     note: row.note,
     category: row.category,
     project: row.project,
+    projectId: row.project_id,
     assignees: row.assignees,
+    assignedUserIds: [],
     completed: row.completed,
+    status: row.status,
     priority: row.priority,
     dueDate: row.due_date ?? '',
     createdAt: row.created_at,
@@ -69,8 +86,10 @@ function toRow(task: Task, userId: string): TaskRow {
     note: task.note,
     category: task.category,
     project: task.project,
+    project_id: task.projectId,
     assignees: task.assignees,
     completed: task.completed,
+    status: task.status,
     priority: task.priority,
     due_date: task.dueDate || null,
     created_at: task.createdAt,
@@ -166,8 +185,108 @@ function AuthScreen() {
   )
 }
 
+const kanbanColumns: { status: TaskStatus; label: string }[] = [
+  { status: 'todo', label: 'Nové' },
+  { status: 'in_progress', label: 'Rozpracované' },
+  { status: 'blocked', label: 'Blokované' },
+  { status: 'done', label: 'Hotové' },
+]
+
+function KanbanBoard({
+  tasks,
+  onStatusChange,
+  onEdit,
+}: {
+  tasks: Task[]
+  onStatusChange: (task: Task, status: TaskStatus) => void
+  onEdit: (task: Task) => void
+}) {
+  return (
+    <div className="kanban-board">
+      {kanbanColumns.map((column) => {
+        const columnTasks = tasks.filter(
+          (task) => task.status === column.status,
+        )
+        return (
+          <section
+            className="kanban-column"
+            key={column.status}
+            onDragOver={(event) => event.preventDefault()}
+            onDrop={(event) => {
+              const task = tasks.find(
+                (item) => item.id === event.dataTransfer.getData('task-id'),
+              )
+              if (task) onStatusChange(task, column.status)
+            }}
+          >
+            <header>
+              <h3>{column.label}</h3>
+              <span>{columnTasks.length}</span>
+            </header>
+            <div className="kanban-cards">
+              {columnTasks.map((task) => (
+                <article
+                  className="kanban-card"
+                  draggable
+                  key={task.id}
+                  onDragStart={(event) =>
+                    event.dataTransfer.setData('task-id', task.id)
+                  }
+                >
+                  <div className="task-meta">
+                    <span className={`priority ${task.priority}`}>
+                      {priorityLabels[task.priority]}
+                    </span>
+                    <span className="category">{task.category}</span>
+                  </div>
+                  <strong>{task.title}</strong>
+                  {task.note && <p>{task.note}</p>}
+                  <small>{task.project}</small>
+                  <div className="kanban-card-actions">
+                    <select
+                      value={task.status}
+                      onChange={(event) =>
+                        onStatusChange(
+                          task,
+                          event.target.value as TaskStatus,
+                        )
+                      }
+                      aria-label={`Zmeniť stav úlohy ${task.title}`}
+                    >
+                      {kanbanColumns.map((item) => (
+                        <option key={item.status} value={item.status}>
+                          {item.label}
+                        </option>
+                      ))}
+                    </select>
+                    <button type="button" onClick={() => onEdit(task)}>
+                      Upraviť
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </section>
+        )
+      })}
+    </div>
+  )
+}
+
 function TaskApp({ session }: { session: Session }) {
   const [tasks, setTasks] = useState<Task[]>([])
+  const [teamProjects, setTeamProjects] = useState<Project[]>([])
+  const [selectedProjectId, setSelectedProjectId] = useState<string>('all')
+  const [members, setMembers] = useState<ProjectMember[]>([])
+  const [selectedAssigneeIds, setSelectedAssigneeIds] = useState<string[]>([])
+  const [viewMode, setViewMode] = useState<'list' | 'kanban'>('list')
+  const [showProjectForm, setShowProjectForm] = useState(false)
+  const [newProjectName, setNewProjectName] = useState('')
+  const [newProjectDescription, setNewProjectDescription] = useState('')
+  const [inviteEmail, setInviteEmail] = useState('')
+  const [pendingInvitations, setPendingInvitations] = useState<
+    { id: string; project_id: string; projectName: string; role: string }[]
+  >([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [title, setTitle] = useState('')
@@ -177,6 +296,7 @@ function TaskApp({ session }: { session: Session }) {
   const [assignees, setAssignees] = useState('')
   const [priority, setPriority] = useState<Priority>('medium')
   const [dueDate, setDueDate] = useState('')
+  const [status, setStatus] = useState<TaskStatus>('todo')
   const [filter, setFilter] = useState<Filter>('all')
   const [query, setQuery] = useState('')
   const [projectFilter, setProjectFilter] = useState('all')
@@ -202,6 +322,19 @@ function TaskApp({ session }: { session: Session }) {
       }
 
       const remoteTasks = (data as TaskRow[]).map(fromRow)
+      if (remoteTasks.length > 0) {
+        const { data: assignments } = await supabase
+          .from('task_assignees')
+          .select('task_id, user_id')
+          .in(
+            'task_id',
+            remoteTasks.map((task) => task.id),
+          )
+        for (const assignment of assignments ?? []) {
+          const task = remoteTasks.find((item) => item.id === assignment.task_id)
+          if (task) task.assignedUserIds.push(assignment.user_id)
+        }
+      }
       if (remoteTasks.length === 0) {
         const localTasks = readLocalTasks()
         if (localTasks.length > 0) {
@@ -225,6 +358,73 @@ function TaskApp({ session }: { session: Session }) {
     void loadTasks()
   }, [session.user.id])
 
+  useEffect(() => {
+    async function loadTeamData() {
+      const { data: projectRows, error: projectError } = await supabase
+        .from('projects')
+        .select('id, name, description, owner_id')
+        .order('created_at')
+      if (projectError) {
+        setError(projectError.message)
+        return
+      }
+      const loadedProjects = (projectRows ?? []).map((item) => ({
+        id: item.id,
+        name: item.name,
+        description: item.description,
+        ownerId: item.owner_id,
+      }))
+      setTeamProjects(loadedProjects)
+
+      const { data: invitations } = await supabase
+        .from('project_invitations')
+        .select('id, project_id, role')
+        .is('accepted_at', null)
+      setPendingInvitations(
+        (invitations ?? []).map((item) => ({
+          ...item,
+          projectName:
+            loadedProjects.find((project) => project.id === item.project_id)
+              ?.name ?? 'Nový projekt',
+        })),
+      )
+    }
+    void loadTeamData()
+  }, [session.user.id])
+
+  useEffect(() => {
+    async function loadMembers() {
+      if (selectedProjectId === 'all' || selectedProjectId === 'personal') {
+        setMembers([])
+        return
+      }
+      const { data: membershipRows } = await supabase
+        .from('project_members')
+        .select('user_id, role')
+        .eq('project_id', selectedProjectId)
+      const userIds = (membershipRows ?? []).map((item) => item.user_id)
+      if (userIds.length === 0) return setMembers([])
+      const { data: profiles } = await supabase
+        .from('profiles')
+        .select('id, email, display_name')
+        .in('id', userIds)
+      setMembers(
+        (membershipRows ?? []).map((membership) => {
+          const profile = (profiles ?? []).find(
+            (item) => item.id === membership.user_id,
+          )
+          return {
+            userId: membership.user_id,
+            email: profile?.email ?? '',
+            displayName: profile?.display_name ?? '',
+            role: membership.role,
+          }
+        }),
+      )
+    }
+    void loadMembers()
+  }, [selectedProjectId])
+
   const projects = useMemo(
     () =>
       Array.from(new Set(tasks.map((task) => task.project))).sort((a, b) =>
@@ -236,6 +436,11 @@ function TaskApp({ session }: { session: Session }) {
   const visibleTasks = useMemo(() => {
     const normalizedQuery = query.trim().toLocaleLowerCase('sk')
     return tasks
+      .filter((task) => {
+        if (selectedProjectId === 'all') return true
+        if (selectedProjectId === 'personal') return task.projectId === null
+        return task.projectId === selectedProjectId
+      })
       .filter(
         (task) => projectFilter === 'all' || task.project === projectFilter,
       )
@@ -251,12 +456,105 @@ function TaskApp({ session }: { session: Session }) {
           .includes(normalizedQuery),
       )
       .sort((a, b) => Number(a.completed) - Number(b.completed))
-  }, [tasks, filter, query, projectFilter])
+  }, [tasks, filter, query, projectFilter, selectedProjectId])
 
   const completedCount = tasks.filter((task) => task.completed).length
   const progress = tasks.length
     ? Math.round((completedCount / tasks.length) * 100)
     : 0
+
+  async function createProject(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!newProjectName.trim()) return
+    const { data, error: createError } = await supabase
+      .from('projects')
+      .insert({
+        name: newProjectName.trim(),
+        description: newProjectDescription.trim(),
+        owner_id: session.user.id,
+      })
+      .select('id, name, description, owner_id')
+      .single()
+    if (createError) return setError(createError.message)
+    const created: Project = {
+      id: data.id,
+      name: data.name,
+      description: data.description,
+      ownerId: data.owner_id,
+    }
+    setTeamProjects((current) => [...current, created])
+    setSelectedProjectId(created.id)
+    setNewProjectName('')
+    setNewProjectDescription('')
+    setShowProjectForm(false)
+  }
+
+  async function inviteMember(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (
+      !inviteEmail.trim() ||
+      selectedProjectId === 'all' ||
+      selectedProjectId === 'personal'
+    )
+      return
+    const { error: inviteError } = await supabase
+      .from('project_invitations')
+      .upsert(
+        {
+          project_id: selectedProjectId,
+          email: inviteEmail.trim().toLowerCase(),
+          invited_by: session.user.id,
+          role: 'member',
+          accepted_at: null,
+        },
+        { onConflict: 'project_id,email' },
+      )
+    if (inviteError) return setError(inviteError.message)
+    setInviteEmail('')
+    setError('Pozvánka bola pripravená. Člen ju uvidí po prihlásení.')
+  }
+
+  async function acceptInvitation(id: string, projectId: string) {
+    const { error: acceptError } = await supabase.rpc(
+      'accept_project_invitation',
+      { invitation_id: id },
+    )
+    if (acceptError) return setError(acceptError.message)
+    setPendingInvitations((current) => current.filter((item) => item.id !== id))
+    const { data } = await supabase
+      .from('projects')
+      .select('id, name, description, owner_id')
+      .eq('id', projectId)
+      .single()
+    if (data) {
+      setTeamProjects((current) => [
+        ...current.filter((item) => item.id !== data.id),
+        {
+          id: data.id,
+          name: data.name,
+          description: data.description,
+          ownerId: data.owner_id,
+        },
+      ])
+      setSelectedProjectId(data.id)
+    }
+  }
+
+  async function changeTaskStatus(task: Task, nextStatus: TaskStatus) {
+    const completed = nextStatus === 'done'
+    const { error: statusError } = await supabase
+      .from('tasks')
+      .update({ status: nextStatus, completed })
+      .eq('id', task.id)
+    if (statusError) return setError(statusError.message)
+    setTasks((current) =>
+      current.map((item) =>
+        item.id === task.id
+          ? { ...item, status: nextStatus, completed }
+          : item,
+      ),
+    )
+  }
 
   async function addTask(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -268,9 +566,17 @@ function TaskApp({ session }: { session: Session }) {
       title: cleanTitle,
       note: note.trim(),
       category,
-      project: project.trim() || 'Bez projektu',
+      project:
+        teamProjects.find((item) => item.id === selectedProjectId)?.name ??
+        (project.trim() || 'Bez projektu'),
+      projectId:
+        selectedProjectId !== 'all' && selectedProjectId !== 'personal'
+          ? selectedProjectId
+          : null,
       assignees: assignees.split(',').map((p) => p.trim()).filter(Boolean),
+      assignedUserIds: selectedAssigneeIds,
       completed: false,
+      status,
       priority,
       dueDate,
       createdAt: new Date().toISOString(),
@@ -279,6 +585,17 @@ function TaskApp({ session }: { session: Session }) {
       .from('tasks')
       .insert(toRow(task, session.user.id))
     if (insertError) return setError(insertError.message)
+    if (selectedAssigneeIds.length > 0) {
+      const { error: assignmentError } = await supabase
+        .from('task_assignees')
+        .insert(
+          selectedAssigneeIds.map((userId) => ({
+            task_id: task.id,
+            user_id: userId,
+          })),
+        )
+      if (assignmentError) return setError(assignmentError.message)
+    }
     setTasks((current) => [task, ...current])
     setTitle('')
     setNote('')
@@ -287,18 +604,23 @@ function TaskApp({ session }: { session: Session }) {
     setAssignees('')
     setDueDate('')
     setPriority('medium')
+    setStatus('todo')
+    setSelectedAssigneeIds([])
   }
 
   async function toggleTask(task: Task) {
     const completed = !task.completed
+    const nextStatus: TaskStatus = completed ? 'done' : 'todo'
     const { error: updateError } = await supabase
       .from('tasks')
-      .update({ completed })
+      .update({ completed, status: nextStatus })
       .eq('id', task.id)
     if (updateError) return setError(updateError.message)
     setTasks((current) =>
       current.map((item) =>
-        item.id === task.id ? { ...item, completed } : item,
+        item.id === task.id
+          ? { ...item, completed, status: nextStatus }
+          : item,
       ),
     )
   }
@@ -381,6 +703,129 @@ function TaskApp({ session }: { session: Session }) {
             <small>{completedCount} z {tasks.length} úloh dokončených</small>
           </div>
         </section>
+        <section className="project-hub">
+          <div className="project-tabs">
+            <button
+              className={selectedProjectId === 'all' ? 'active' : ''}
+              type="button"
+              onClick={() => setSelectedProjectId('all')}
+            >
+              Všetky úlohy
+            </button>
+            <button
+              className={selectedProjectId === 'personal' ? 'active' : ''}
+              type="button"
+              onClick={() => setSelectedProjectId('personal')}
+            >
+              Osobné
+            </button>
+            {teamProjects.map((item) => (
+              <button
+                className={selectedProjectId === item.id ? 'active' : ''}
+                key={item.id}
+                type="button"
+                onClick={() => setSelectedProjectId(item.id)}
+              >
+                {item.name}
+              </button>
+            ))}
+            <button
+              className="add-project"
+              type="button"
+              onClick={() => setShowProjectForm((current) => !current)}
+            >
+              + Nový projekt
+            </button>
+          </div>
+          <div className="view-switch">
+            <button
+              className={viewMode === 'list' ? 'active' : ''}
+              type="button"
+              onClick={() => setViewMode('list')}
+            >
+              Zoznam
+            </button>
+            <button
+              className={viewMode === 'kanban' ? 'active' : ''}
+              type="button"
+              onClick={() => setViewMode('kanban')}
+            >
+              Kanban
+            </button>
+          </div>
+        </section>
+
+        {showProjectForm && (
+          <form className="project-form" onSubmit={createProject}>
+            <label>
+              Názov projektu
+              <input
+                value={newProjectName}
+                onChange={(event) => setNewProjectName(event.target.value)}
+                placeholder="Napr. Nový web"
+                required
+              />
+            </label>
+            <label>
+              Popis
+              <input
+                value={newProjectDescription}
+                onChange={(event) =>
+                  setNewProjectDescription(event.target.value)
+                }
+                placeholder="Krátky cieľ projektu"
+              />
+            </label>
+            <button className="primary-button" type="submit">
+              Vytvoriť projekt
+            </button>
+          </form>
+        )}
+
+        {pendingInvitations.length > 0 && (
+          <section className="invitation-list">
+            <strong>Čakajúce pozvánky</strong>
+            {pendingInvitations.map((invitation) => (
+              <div key={invitation.id}>
+                <span>
+                  Projekt {invitation.projectName} · {invitation.role}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void acceptInvitation(
+                      invitation.id,
+                      invitation.project_id,
+                    )
+                  }
+                >
+                  Prijať
+                </button>
+              </div>
+            ))}
+          </section>
+        )}
+
+        {selectedProjectId !== 'all' &&
+          selectedProjectId !== 'personal' && (
+            <section className="team-bar">
+              <div>
+                <strong>Tím projektu</strong>
+                <span>{members.length} členov</span>
+              </div>
+              <form onSubmit={inviteMember}>
+                <input
+                  type="email"
+                  value={inviteEmail}
+                  onChange={(event) => setInviteEmail(event.target.value)}
+                  placeholder="E-mail nového člena"
+                  required
+                />
+                <button type="submit">Pozvať</button>
+              </form>
+            </section>
+          )}
+
         <section className="workspace">
           {error && <div className="error-banner">{error}</div>}
           <form className="task-form" onSubmit={addTask}>
@@ -393,6 +838,18 @@ function TaskApp({ session }: { session: Session }) {
               <label>Priorita<select value={priority} onChange={(e) => setPriority(e.target.value as Priority)}><option value="low">Nízka</option><option value="medium">Stredná</option><option value="high">Vysoká</option></select></label>
               <label>Termín<input type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} /></label>
               <label>Kategória<select value={category} onChange={(e) => setCategory(e.target.value)}>{categories.map((item) => <option key={item}>{item}</option>)}</select></label>
+              <label>
+                Stav
+                <select
+                  value={status}
+                  onChange={(e) => setStatus(e.target.value as TaskStatus)}
+                >
+                  <option value="todo">Nová</option>
+                  <option value="in_progress">Rozpracovaná</option>
+                  <option value="blocked">Blokovaná</option>
+                  <option value="done">Hotová</option>
+                </select>
+              </label>
             </div>
             <label className="note-field">Poznámka<textarea value={note} onChange={(e) => setNote(e.target.value)} placeholder="Doplň podrobnosti…" rows={2} /></label>
             <div className="details-grid">
@@ -400,12 +857,50 @@ function TaskApp({ session }: { session: Session }) {
               <label>Priradené osoby<input value={assignees} onChange={(e) => setAssignees(e.target.value)} placeholder="Jana, Peter, Martin" /></label>
               <datalist id="project-options">{projects.map((item) => <option key={item} value={item} />)}</datalist>
             </div>
+            {members.length > 0 && (
+              <fieldset className="member-picker">
+                <legend>Priradiť členov tímu</legend>
+                {members.map((member) => (
+                  <label key={member.userId}>
+                    <input
+                      type="checkbox"
+                      checked={selectedAssigneeIds.includes(member.userId)}
+                      onChange={(event) =>
+                        setSelectedAssigneeIds((current) =>
+                          event.target.checked
+                            ? [...current, member.userId]
+                            : current.filter((id) => id !== member.userId),
+                        )
+                      }
+                    />
+                    {member.displayName || member.email}
+                  </label>
+                ))}
+              </fieldset>
+            )}
           </form>
           <div className="toolbar">
             <div className="filters">{(['all', 'active', 'completed'] as Filter[]).map((item) => <button className={filter === item ? 'active' : ''} key={item} onClick={() => setFilter(item)} type="button">{item === 'all' ? 'Všetky' : item === 'active' ? 'Aktívne' : 'Hotové'}</button>)}</div>
             <input className="search" type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Hľadať úlohu…" />
             <select className="project-filter" value={projectFilter} onChange={(e) => setProjectFilter(e.target.value)}><option value="all">Všetky projekty</option>{projects.map((item) => <option key={item}>{item}</option>)}</select>
           </div>
+          {viewMode === 'kanban' ? (
+            loading ? (
+              <div className="empty-state"><p>Načítavam úlohy…</p></div>
+            ) : (
+              <KanbanBoard
+                tasks={visibleTasks}
+                onStatusChange={(task, nextStatus) =>
+                  void changeTaskStatus(task, nextStatus)
+                }
+                onEdit={(task) => {
+                  startEditing(task)
+                  setViewMode('list')
+                }}
+              />
+            )
+          ) : (
+            <>
           <div className="list-heading"><h2>Moje úlohy</h2><span>{visibleTasks.length}</span></div>
           {loading ? <div className="empty-state"><p>Načítavam úlohy…</p></div> : visibleTasks.length > 0 ? (
             <ul className="task-list">{visibleTasks.map((task) => (
@@ -426,6 +921,8 @@ function TaskApp({ session }: { session: Session }) {
             ))}</ul>
           ) : <div className="empty-state"><span>✓</span><h3>Všetko je vybavené</h3><p>Pridaj novú úlohu alebo zmeň filter.</p></div>}
           {completedCount > 0 && <button className="clear-button" type="button" onClick={() => void clearCompleted()}>Vymazať dokončené úlohy</button>}
+            </>
+          )}
         </section>
       </main>
       <footer>TaskFlow · Malé kroky, veľký pokrok.</footer>
